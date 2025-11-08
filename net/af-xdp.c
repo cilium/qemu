@@ -16,6 +16,7 @@
 #include <linux/if_link.h>
 #include <linux/if_xdp.h>
 #include <net/if.h>
+#include <xdp/libxdp.h>
 #include <xdp/xsk.h>
 
 #include "clients.h"
@@ -115,7 +116,7 @@ static void af_xdp_complete_tx(AFXDPState *s)
 
     for (i = 0; i < done; i++) {
         addr = (void *) xsk_ring_cons__comp_addr(&s->cq, idx++);
-        s->pool[s->n_pool++] = *addr;
+        s->pool[s->n_pool++] = *addr - sizeof(struct xsk_tx_metadata);
         s->outstanding_tx--;
     }
 
@@ -177,7 +178,7 @@ static ssize_t af_xdp_receive(NetClientState *nc,
     }
 
     desc = xsk_ring_prod__tx_desc(&s->tx, idx);
-    desc->addr = s->pool[--s->n_pool];
+    desc->addr = s->pool[--s->n_pool] + sizeof(struct xsk_tx_metadata);
     desc->len = plen;
 
     data = xsk_umem__get_data(s->buffer, desc->addr);
@@ -281,7 +282,6 @@ static void af_xdp_send(void *opaque)
 
         vhdr = iov.iov_base;
         memset(vhdr, 0, sizeof(*vhdr));
-        /* TODO: AF_XDP support to pass csum offload along. */
         vhdr->flags |= VIRTIO_NET_HDR_F_DATA_VALID;
 
         s->pool[s->n_pool++] = desc->addr;
@@ -340,35 +340,29 @@ static void af_xdp_cleanup(NetClientState *nc)
 
 static int af_xdp_umem_create(AFXDPState *s, int sock_fd, Error **errp)
 {
-    struct xsk_umem_config config = {
+    DECLARE_LIBXDP_OPTS(xsk_umem_opts, opts,
         .fill_size = XSK_RING_PROD__DEFAULT_NUM_DESCS,
         .comp_size = XSK_RING_CONS__DEFAULT_NUM_DESCS,
         .frame_size = XSK_UMEM__DEFAULT_FRAME_SIZE,
         .flags = XDP_UMEM_TX_METADATA_LEN,
         .tx_metadata_len = sizeof(struct xsk_tx_metadata),
-    };
+    );
     uint64_t n_descs;
-    uint64_t size;
     int64_t i;
-    int ret;
 
     /* Number of descriptors if all 4 queues (rx, tx, cq, fq) are full. */
     n_descs = (XSK_RING_PROD__DEFAULT_NUM_DESCS
                + XSK_RING_CONS__DEFAULT_NUM_DESCS) * 2;
-    size = n_descs * XSK_UMEM__DEFAULT_FRAME_SIZE;
+    opts.size = n_descs * XSK_UMEM__DEFAULT_FRAME_SIZE;
 
-    s->buffer = qemu_memalign(qemu_real_host_page_size(), size);
-    memset(s->buffer, 0, size);
+    s->buffer = qemu_memalign(qemu_real_host_page_size(), opts.size);
+    memset(s->buffer, 0, opts.size);
 
-    if (sock_fd < 0) {
-        ret = xsk_umem__create(&s->umem, s->buffer, size,
-                               &s->fq, &s->cq, &config);
-    } else {
-        ret = xsk_umem__create_with_fd(&s->umem, sock_fd, s->buffer, size,
-                                       &s->fq, &s->cq, &config);
-    }
+    if (sock_fd >= 0)
+        opts.fd = sock_fd;
 
-    if (ret) {
+    s->umem = xsk_umem__create_opts(s->buffer, &s->fq, &s->cq, &opts);
+    if (!s->umem) {
         qemu_vfree(s->buffer);
         error_setg_errno(errp, errno,
                          "failed to create umem for %s queue_index: %d",
